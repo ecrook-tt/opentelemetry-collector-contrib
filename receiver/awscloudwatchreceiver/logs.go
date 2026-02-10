@@ -54,15 +54,21 @@ type client interface {
 
 type streamNames struct {
 	group string
+	arn   string
 	names []*string
 }
 
 func (sn *streamNames) request(limit int, nextToken string, st, et *time.Time) *cloudwatchlogs.FilterLogEventsInput {
 	base := &cloudwatchlogs.FilterLogEventsInput{
-		LogGroupName: &sn.group,
-		StartTime:    aws.Int64(st.UnixMilli()),
-		EndTime:      aws.Int64(et.UnixMilli()),
-		Limit:        aws.Int32(int32(limit)),
+		StartTime: aws.Int64(st.UnixMilli()),
+		EndTime:   aws.Int64(et.UnixMilli()),
+		Limit:     aws.Int32(int32(limit)),
+	}
+	// Use ARN if available (required for cross-account access), otherwise fall back to name
+	if sn.arn != "" {
+		base.LogGroupIdentifier = &sn.arn
+	} else {
+		base.LogGroupName = &sn.group
 	}
 	if len(sn.names) > 0 {
 		base.LogStreamNames = aws.ToStringSlice(sn.names)
@@ -77,18 +83,33 @@ func (sn *streamNames) groupName() string {
 	return sn.group
 }
 
+func (sn *streamNames) groupIdentifier() string {
+	// Use ARN if available for checkpoint key (important for linked accounts)
+	// Otherwise use name for backward compatibility
+	if sn.arn != "" {
+		return sn.arn
+	}
+	return sn.group
+}
+
 type streamPrefix struct {
 	group  string
+	arn    string
 	prefix *string
 }
 
 func (sp *streamPrefix) request(limit int, nextToken string, st, et *time.Time) *cloudwatchlogs.FilterLogEventsInput {
 	base := &cloudwatchlogs.FilterLogEventsInput{
-		LogGroupName:        &sp.group,
 		StartTime:           aws.Int64(st.UnixMilli()),
 		EndTime:             aws.Int64(et.UnixMilli()),
 		Limit:               aws.Int32(int32(limit)),
 		LogStreamNamePrefix: sp.prefix,
+	}
+	// Use ARN if available (required for cross-account access), otherwise fall back to name
+	if sp.arn != "" {
+		base.LogGroupIdentifier = &sp.arn
+	} else {
+		base.LogGroupName = &sp.group
 	}
 	if nextToken != "" {
 		base.NextToken = aws.String(nextToken)
@@ -100,9 +121,19 @@ func (sp *streamPrefix) groupName() string {
 	return sp.group
 }
 
+func (sp *streamPrefix) groupIdentifier() string {
+	// Use ARN if available for checkpoint key (important for linked accounts)
+	// Otherwise use name for backward compatibility
+	if sp.arn != "" {
+		return sp.arn
+	}
+	return sp.group
+}
+
 type groupRequest interface {
 	request(limit int, nextToken string, st, et *time.Time) *cloudwatchlogs.FilterLogEventsInput
 	groupName() string
+	groupIdentifier() string
 }
 
 func newLogsReceiver(cfg *Config, settings receiver.Settings, consumer consumer.Logs) *logsReceiver {
@@ -219,23 +250,24 @@ func (l *logsReceiver) poll(ctx context.Context) error {
 
 		// Retrieve the last persisted timestamp for this log group if exists
 		if l.cloudwatchCheckpointPersister != nil {
-			logGroup := r.groupName()
-			checkpoint, err := l.cloudwatchCheckpointPersister.GetCheckpoint(ctx, logGroup)
+			// Use groupIdentifier which returns ARN for linked accounts, name otherwise
+			logGroupKey := r.groupIdentifier()
+			checkpoint, err := l.cloudwatchCheckpointPersister.GetCheckpoint(ctx, logGroupKey)
 			if err == nil && checkpoint != "" {
 				parsedTime, parseErr := time.Parse(time.RFC3339, checkpoint)
 				if parseErr == nil && parsedTime.After(startTime) {
 					startTime = parsedTime
 					l.settings.Logger.Info("Resuming from previously known checkpoint(s)",
-						zap.String("logGroup", logGroup),
+						zap.String("logGroupKey", logGroupKey),
 						zap.Time("startTime", startTime))
 				} else if parseErr != nil {
 					l.settings.Logger.Warn("Failed to parse persisted timestamp, using default start time",
-						zap.String("logGroup", logGroup),
+						zap.String("logGroupKey", logGroupKey),
 						zap.String("checkpoint", checkpoint),
 						zap.Error(parseErr))
-					if err := l.cloudwatchCheckpointPersister.DeleteCheckpoint(ctx, logGroup); err != nil {
+					if err := l.cloudwatchCheckpointPersister.DeleteCheckpoint(ctx, logGroupKey); err != nil {
 						l.settings.Logger.Error("Failed to delete invalid checkpoint",
-							zap.String("logGroup", logGroup),
+							zap.String("logGroupKey", logGroupKey),
 							zap.String("checkpoint", checkpoint),
 							zap.Error(err))
 					}
@@ -250,12 +282,13 @@ func (l *logsReceiver) poll(ctx context.Context) error {
 
 		// Persist the new end time as the checkpoint for this log group
 		if l.cloudwatchCheckpointPersister != nil {
-			logGroup := r.groupName()
+			// Use groupIdentifier which returns ARN for linked accounts, name otherwise
+			logGroupKey := r.groupIdentifier()
 			newCheckpoint := endTime.Format(time.RFC3339)
-			err := l.cloudwatchCheckpointPersister.SetCheckpoint(ctx, logGroup, newCheckpoint)
+			err := l.cloudwatchCheckpointPersister.SetCheckpoint(ctx, logGroupKey, newCheckpoint)
 			if err != nil {
 				l.settings.Logger.Error("failed to persist timestamp checkpoint",
-					zap.String("logGroup", logGroup),
+					zap.String("logGroupKey", logGroupKey),
 					zap.String("checkpoint", newCheckpoint),
 					zap.Error(err))
 			}
@@ -426,18 +459,25 @@ func (l *logsReceiver) discoverGroups(ctx context.Context, auto *AutodiscoverCon
 
 			numGroups++
 
+			// Extract both name and ARN for cross-account support
+			logGroupName := *lg.LogGroupName
+			logGroupArn := ""
+			if lg.Arn != nil {
+				logGroupArn = *lg.Arn
+			}
+
 			// default behavior is to collect all if not stream filtered
 			if len(auto.Streams.Names) == 0 && len(auto.Streams.Prefixes) == 0 {
-				groups = append(groups, &streamNames{group: *lg.LogGroupName})
+				groups = append(groups, &streamNames{group: logGroupName, arn: logGroupArn})
 				continue
 			}
 
 			for _, prefix := range auto.Streams.Prefixes {
-				groups = append(groups, &streamPrefix{group: *lg.LogGroupName, prefix: prefix})
+				groups = append(groups, &streamPrefix{group: logGroupName, arn: logGroupArn, prefix: prefix})
 			}
 
 			if len(auto.Streams.Names) > 0 {
-				groups = append(groups, &streamNames{group: *lg.LogGroupName, names: auto.Streams.Names})
+				groups = append(groups, &streamNames{group: logGroupName, arn: logGroupArn, names: auto.Streams.Names})
 			}
 		}
 		nextToken = dlgResults.NextToken
