@@ -743,13 +743,14 @@ func defaultMockClient() client {
 }
 
 var (
-	testLogGroupName     = "test-log-group-name"
-	testLogGroupArn      = "arn:aws:logs:us-east-1:123456789012:log-group:test-log-group-name:*"
-	testLinkedAccountArn = "arn:aws:logs:us-east-1:987654321098:log-group:/aws/lambda/linked-function:*"
-	testLogStreamName    = "test-log-stream-name"
-	testLogStreamName2   = "test-log-stream-name-2"
-	testLogStreamPrefix  = "test-log-stream"
-	testEventIDs         = []string{
+	testLogGroupName        = "test-log-group-name"
+	testLogGroupArn         = "arn:aws:logs:us-east-1:123456789012:log-group:test-log-group-name:*"
+	testLinkedAccountArn    = "arn:aws:logs:us-east-1:987654321098:log-group:/aws/lambda/linked-function:*"
+	testLinkedAccountArnAPI = "arn:aws:logs:us-east-1:987654321098:log-group:/aws/lambda/linked-function" // Without :* for API calls
+	testLogStreamName       = "test-log-stream-name"
+	testLogStreamName2      = "test-log-stream-name-2"
+	testLogStreamPrefix     = "test-log-stream"
+	testEventIDs            = []string{
 		"37134448277055698880077365577645869800162629528367333379",
 		"37134448277055698880077365577645869800162629528367333380",
 		"37134448277055698880077365577645869800162629528367333381",
@@ -796,13 +797,14 @@ func TestLinkedAccountsWithARN(t *testing.T) {
 			NextToken: nil,
 		}, nil)
 
-	// Mock FilterLogEvents to accept requests with LogGroupIdentifier (ARN)
+	// Mock FilterLogEvents to accept requests with LogGroupIdentifier (ARN without :* suffix)
 	mc.On(
 		"FilterLogEvents",
 		mock.Anything,
 		mock.MatchedBy(func(input *cloudwatchlogs.FilterLogEventsInput) bool {
 			// Verify that LogGroupIdentifier is used (not LogGroupName) for linked accounts
-			return input.LogGroupIdentifier != nil && *input.LogGroupIdentifier == testLinkedAccountArn
+			// and that the :* suffix has been stripped
+			return input.LogGroupIdentifier != nil && *input.LogGroupIdentifier == testLinkedAccountArnAPI
 		}),
 		mock.Anything,
 	).Return(
@@ -843,8 +845,8 @@ func TestLinkedAccountsWithARN(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, groups, 1)
 
-	// Verify that the discovered group has the ARN
-	require.Equal(t, testLinkedAccountArn, groups[0].groupIdentifier())
+	// Verify that the discovered group has the ARN with :* suffix stripped
+	require.Equal(t, testLinkedAccountArnAPI, groups[0].groupIdentifier())
 
 	// Poll for logs (should use LogGroupIdentifier with ARN)
 	logsRcvr.groupRequests = groups

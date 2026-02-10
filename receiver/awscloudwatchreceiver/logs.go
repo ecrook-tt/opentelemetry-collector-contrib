@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -464,6 +465,9 @@ func (l *logsReceiver) discoverGroups(ctx context.Context, auto *AutodiscoverCon
 			logGroupArn := ""
 			if lg.Arn != nil {
 				logGroupArn = *lg.Arn
+				// Strip the :* suffix that DescribeLogGroups returns, as FilterLogEvents
+				// logGroupIdentifier field doesn't accept it (pattern: [\w#+=/:,.@-]*)
+				logGroupArn = strings.TrimSuffix(logGroupArn, ":*")
 			}
 
 			// default behavior is to collect all if not stream filtered
