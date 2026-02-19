@@ -292,6 +292,8 @@ func TestAutodiscoverPattern(t *testing.T) {
 	grs, err := alertRcvr.discoverGroups(t.Context(), cfg.Logs.Groups.AutodiscoverConfig)
 	require.NoError(t, err)
 	require.Len(t, grs, 1)
+	// Assert when a log group is discovered by name instead of ARN (the default), .groupIdentifier() returns name, not ARN.
+	require.Equal(t, testLogGroupName, grs[0].groupIdentifier())
 
 	cfg.Logs.Groups = GroupConfig{
 		AutodiscoverConfig: &AutodiscoverConfig{
@@ -743,11 +745,13 @@ func defaultMockClient() client {
 }
 
 var (
-	testLogGroupName    = "test-log-group-name"
-	testLogStreamName   = "test-log-stream-name"
-	testLogStreamName2  = "test-log-stream-name-2"
-	testLogStreamPrefix = "test-log-stream"
-	testEventIDs        = []string{
+	testLogGroupName         = "test-log-group-name"
+	testLogGroupArn          = "arn:aws:logs:us-east-1:987654321098:log-group:/aws/lambda/linked-function:*"
+	testLogGroupArnSanitized = "arn:aws:logs:us-east-1:987654321098:log-group:/aws/lambda/linked-function" // Without :* for API calls
+	testLogStreamName        = "test-log-stream-name"
+	testLogStreamName2       = "test-log-stream-name-2"
+	testLogStreamPrefix      = "test-log-stream"
+	testEventIDs             = []string{
 		"37134448277055698880077365577645869800162629528367333379",
 		"37134448277055698880077365577645869800162629528367333380",
 		"37134448277055698880077365577645869800162629528367333381",
@@ -770,4 +774,93 @@ func (mc *mockClient) DescribeLogGroups(ctx context.Context, input *cloudwatchlo
 func (mc *mockClient) FilterLogEvents(ctx context.Context, input *cloudwatchlogs.FilterLogEventsInput, opts ...func(options *cloudwatchlogs.Options)) (*cloudwatchlogs.FilterLogEventsOutput, error) {
 	args := mc.Called(ctx, input, opts)
 	return args.Get(0).(*cloudwatchlogs.FilterLogEventsOutput), args.Error(1)
+}
+
+func TestLinkedAccountsWithARN(t *testing.T) {
+	mc := &mockClient{}
+
+	// Mock DescribeLogGroups to return a log group with ARN (simulating linked account discovery)
+	mc.On(
+		"DescribeLogGroups",
+		mock.Anything,
+		mock.MatchedBy(func(input *cloudwatchlogs.DescribeLogGroupsInput) bool {
+			return input.IncludeLinkedAccounts != nil && *input.IncludeLinkedAccounts
+		}),
+		mock.Anything,
+	).Return(
+		&cloudwatchlogs.DescribeLogGroupsOutput{
+			LogGroups: []types.LogGroup{
+				{
+					LogGroupName: aws.String("/aws/lambda/linked-function"),
+					Arn:          &testLogGroupArn,
+				},
+			},
+			NextToken: nil,
+		}, nil)
+
+	// Mock FilterLogEvents to accept requests with LogGroupIdentifier (ARN without :* suffix)
+	mc.On(
+		"FilterLogEvents",
+		mock.Anything,
+		mock.MatchedBy(func(input *cloudwatchlogs.FilterLogEventsInput) bool {
+			// Verify that LogGroupIdentifier is used (not LogGroupName) for linked accounts
+			// and that the :* suffix has been stripped
+			return input.LogGroupIdentifier != nil && *input.LogGroupIdentifier == testLogGroupArnSanitized
+		}),
+		mock.Anything,
+	).Return(
+		&cloudwatchlogs.FilterLogEventsOutput{
+			Events: []types.FilteredLogEvent{
+				{
+					EventId:       &testEventIDs[0],
+					IngestionTime: &testIngestionTime,
+					LogStreamName: &testLogStreamName,
+					Message:       aws.String("Test message from linked account"),
+					Timestamp:     &testTimeStamp,
+				},
+			},
+			NextToken: nil,
+		}, nil)
+
+	cfg := createDefaultConfig().(*Config)
+	cfg.Region = "us-east-1"
+	includeLinkedAccounts := true
+	cfg.Logs.Groups = GroupConfig{
+		AutodiscoverConfig: &AutodiscoverConfig{
+			Limit:                 10,
+			Prefix:                "/aws/lambda/",
+			IncludeLinkedAccounts: &includeLinkedAccounts,
+		},
+	}
+
+	sink := &consumertest.LogsSink{}
+	logsRcvr := newLogsReceiver(cfg, receiver.Settings{
+		TelemetrySettings: component.TelemetrySettings{
+			Logger: zap.NewNop(),
+		},
+	}, sink)
+	logsRcvr.client = mc
+
+	// Discover log groups (should include ARN)
+	groups, err := logsRcvr.discoverGroups(t.Context(), logsRcvr.autodiscover)
+	require.NoError(t, err)
+	require.Len(t, groups, 1)
+
+	// Verify that the discovered group has the ARN with :* suffix stripped
+	require.Equal(t, testLogGroupArnSanitized, groups[0].groupIdentifier())
+
+	// Poll for logs (should use LogGroupIdentifier with ARN)
+	logsRcvr.groupRequests = groups
+	err = logsRcvr.poll(t.Context())
+	require.NoError(t, err)
+
+	// Verify logs were received
+	require.Eventually(t, func() bool {
+		return sink.LogRecordCount() > 0
+	}, 2*time.Second, 10*time.Millisecond)
+
+	logs := sink.AllLogs()
+	require.Len(t, logs, 1)
+
+	mc.AssertExpectations(t)
 }
