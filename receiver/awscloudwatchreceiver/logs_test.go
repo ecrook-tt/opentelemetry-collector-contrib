@@ -292,6 +292,8 @@ func TestAutodiscoverPattern(t *testing.T) {
 	grs, err := alertRcvr.discoverGroups(t.Context(), cfg.Logs.Groups.AutodiscoverConfig)
 	require.NoError(t, err)
 	require.Len(t, grs, 1)
+	// Assert when a log group is discovered by name instead of ARN (the default), .groupIdentifier() returns name, not ARN.
+	require.Equal(t, testLogGroupName, grs[0].groupIdentifier())
 
 	cfg.Logs.Groups = GroupConfig{
 		AutodiscoverConfig: &AutodiscoverConfig{
@@ -743,14 +745,13 @@ func defaultMockClient() client {
 }
 
 var (
-	testLogGroupName        = "test-log-group-name"
-	testLogGroupArn         = "arn:aws:logs:us-east-1:123456789012:log-group:test-log-group-name:*"
-	testLinkedAccountArn    = "arn:aws:logs:us-east-1:987654321098:log-group:/aws/lambda/linked-function:*"
-	testLinkedAccountArnAPI = "arn:aws:logs:us-east-1:987654321098:log-group:/aws/lambda/linked-function" // Without :* for API calls
-	testLogStreamName       = "test-log-stream-name"
-	testLogStreamName2      = "test-log-stream-name-2"
-	testLogStreamPrefix     = "test-log-stream"
-	testEventIDs            = []string{
+	testLogGroupName         = "test-log-group-name"
+	testLogGroupArn          = "arn:aws:logs:us-east-1:987654321098:log-group:/aws/lambda/linked-function:*"
+	testLogGroupArnSanitized = "arn:aws:logs:us-east-1:987654321098:log-group:/aws/lambda/linked-function" // Without :* for API calls
+	testLogStreamName        = "test-log-stream-name"
+	testLogStreamName2       = "test-log-stream-name-2"
+	testLogStreamPrefix      = "test-log-stream"
+	testEventIDs             = []string{
 		"37134448277055698880077365577645869800162629528367333379",
 		"37134448277055698880077365577645869800162629528367333380",
 		"37134448277055698880077365577645869800162629528367333381",
@@ -791,7 +792,7 @@ func TestLinkedAccountsWithARN(t *testing.T) {
 			LogGroups: []types.LogGroup{
 				{
 					LogGroupName: aws.String("/aws/lambda/linked-function"),
-					Arn:          &testLinkedAccountArn,
+					Arn:          &testLogGroupArn,
 				},
 			},
 			NextToken: nil,
@@ -804,7 +805,7 @@ func TestLinkedAccountsWithARN(t *testing.T) {
 		mock.MatchedBy(func(input *cloudwatchlogs.FilterLogEventsInput) bool {
 			// Verify that LogGroupIdentifier is used (not LogGroupName) for linked accounts
 			// and that the :* suffix has been stripped
-			return input.LogGroupIdentifier != nil && *input.LogGroupIdentifier == testLinkedAccountArnAPI
+			return input.LogGroupIdentifier != nil && *input.LogGroupIdentifier == testLogGroupArnSanitized
 		}),
 		mock.Anything,
 	).Return(
@@ -846,93 +847,9 @@ func TestLinkedAccountsWithARN(t *testing.T) {
 	require.Len(t, groups, 1)
 
 	// Verify that the discovered group has the ARN with :* suffix stripped
-	require.Equal(t, testLinkedAccountArnAPI, groups[0].groupIdentifier())
+	require.Equal(t, testLogGroupArnSanitized, groups[0].groupIdentifier())
 
 	// Poll for logs (should use LogGroupIdentifier with ARN)
-	logsRcvr.groupRequests = groups
-	err = logsRcvr.poll(t.Context())
-	require.NoError(t, err)
-
-	// Verify logs were received
-	require.Eventually(t, func() bool {
-		return sink.LogRecordCount() > 0
-	}, 2*time.Second, 10*time.Millisecond)
-
-	logs := sink.AllLogs()
-	require.Len(t, logs, 1)
-
-	mc.AssertExpectations(t)
-}
-
-func TestBackwardCompatibilityWithoutARN(t *testing.T) {
-	mc := &mockClient{}
-
-	// Mock DescribeLogGroups to return a log group without ARN (simulating regular account)
-	mc.On(
-		"DescribeLogGroups",
-		mock.Anything,
-		mock.Anything,
-		mock.Anything,
-	).Return(
-		&cloudwatchlogs.DescribeLogGroupsOutput{
-			LogGroups: []types.LogGroup{
-				{
-					LogGroupName: &testLogGroupName,
-					// No ARN provided - simulating non-linked account scenario
-				},
-			},
-			NextToken: nil,
-		}, nil)
-
-	// Mock FilterLogEvents to accept requests with LogGroupName (backward compatibility)
-	mc.On(
-		"FilterLogEvents",
-		mock.Anything,
-		mock.MatchedBy(func(input *cloudwatchlogs.FilterLogEventsInput) bool {
-			// Verify that LogGroupName is used when ARN is not available
-			return input.LogGroupName != nil && *input.LogGroupName == testLogGroupName && input.LogGroupIdentifier == nil
-		}),
-		mock.Anything,
-	).Return(
-		&cloudwatchlogs.FilterLogEventsOutput{
-			Events: []types.FilteredLogEvent{
-				{
-					EventId:       &testEventIDs[0],
-					IngestionTime: &testIngestionTime,
-					LogStreamName: &testLogStreamName,
-					Message:       aws.String("Test message"),
-					Timestamp:     &testTimeStamp,
-				},
-			},
-			NextToken: nil,
-		}, nil)
-
-	cfg := createDefaultConfig().(*Config)
-	cfg.Region = "us-east-1"
-	cfg.Logs.Groups = GroupConfig{
-		AutodiscoverConfig: &AutodiscoverConfig{
-			Limit:  10,
-			Prefix: "test",
-		},
-	}
-
-	sink := &consumertest.LogsSink{}
-	logsRcvr := newLogsReceiver(cfg, receiver.Settings{
-		TelemetrySettings: component.TelemetrySettings{
-			Logger: zap.NewNop(),
-		},
-	}, sink)
-	logsRcvr.client = mc
-
-	// Discover log groups (should not include ARN)
-	groups, err := logsRcvr.discoverGroups(t.Context(), logsRcvr.autodiscover)
-	require.NoError(t, err)
-	require.Len(t, groups, 1)
-
-	// Verify that the discovered group uses name as identifier when ARN is not available
-	require.Equal(t, testLogGroupName, groups[0].groupIdentifier())
-
-	// Poll for logs (should use LogGroupName without ARN)
 	logsRcvr.groupRequests = groups
 	err = logsRcvr.poll(t.Context())
 	require.NoError(t, err)
